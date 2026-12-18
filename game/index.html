@@ -1,0 +1,767 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ember Court — Lantern Duel</title>
+<style>
+  html,body{margin:0;padding:0;background:#14101f;height:100%;overflow:hidden}
+  #wrap{display:flex;align-items:center;justify-content:center;height:100vh}
+  canvas{max-width:100vw;max-height:100vh;box-shadow:0 18px 60px rgba(0,0,0,.65);cursor:pointer}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+/* Ember Court — Lantern Duel
+   An original turn-based card battler. You are the Lantern Keeper;
+   the Ash Herald across the table wants your light. Spend ember
+   energy, summon court creatures, cast lantern spells, and bring
+   the Herald's life to zero before yours goes out.
+   Mouse: click a hand card to play it, click a ready creature then
+   a target to attack, click END TURN. Keys: 1-7 play hand card,
+   Space end turn, Esc cancel, M mute, Enter start / restart. */
+
+var W = 1280, H = 720;
+
+/* ---------- card pool ---------- */
+/* kind: creature | spell. kw: guard (must be attacked first),
+   swift (attacks the turn it is played), drain (heals you for the
+   damage it deals), surge (deals 1 to a random enemy on play). */
+var POOL = [
+  {id:'spark',   name:'Spark Sprite',    cost:1, atk:2, hp:1, kind:'creature', kw:'swift',  hue:'#e8833a', icon:'flame',  text:['Swift.','A laugh, then','a burn.']},
+  {id:'moth',    name:'Candle Moth',     cost:1, atk:1, hp:2, kind:'creature', kw:'drain',  hue:'#d9b45b', icon:'moon',   text:['Drain.','It sips the','light, gently.']},
+  {id:'squire',  name:'Lantern Squire',  cost:2, atk:2, hp:3, kind:'creature', kw:'',       hue:'#c9a86a', icon:'lantern',text:['Carries the','flame onward.']},
+  {id:'fox',     name:'Ember Fox',       cost:2, atk:3, hp:2, kind:'creature', kw:'swift',  hue:'#d96c33', icon:'flame',  text:['Swift.','Nine tails,','all lit.']},
+  {id:'warden',  name:'Gate Warden',     cost:3, atk:2, hp:5, kind:'creature', kw:'guard',  hue:'#7d8aa8', icon:'shield', text:['Guard.','None pass','unlit.']},
+  {id:'witch',   name:'Wick Witch',      cost:3, atk:3, hp:3, kind:'creature', kw:'surge',  hue:'#9a6bc0', icon:'star',   text:['Surge: deal 1','to a random','enemy.']},
+  {id:'knight',  name:'Ash Knight',      cost:4, atk:4, hp:4, kind:'creature', kw:'',       hue:'#8a8f9e', icon:'sword',  text:['Sworn to the','last ember.']},
+  {id:'serpent', name:'River Serpent',   cost:4, atk:3, hp:6, kind:'creature', kw:'drain',  hue:'#3f9e8f', icon:'wave',   text:['Drain.','The river','remembers.']},
+  {id:'golem',   name:'Kiln Golem',      cost:5, atk:5, hp:6, kind:'creature', kw:'guard',  hue:'#b06a45', icon:'shield', text:['Guard.','Baked hard.','Still warm.']},
+  {id:'dancer',  name:'Flame Dancer',    cost:5, atk:6, hp:4, kind:'creature', kw:'swift',  hue:'#e05a4e', icon:'flame',  text:['Swift.','Every step','a small fire.']},
+  {id:'oracle',  name:'Star Oracle',     cost:6, atk:5, hp:7, kind:'creature', kw:'surge',  hue:'#5b7fd9', icon:'eye',    text:['Surge: deal 1','to a random','enemy.']},
+  {id:'dragon',  name:'Cinder Dragon',   cost:8, atk:9, hp:9, kind:'creature', kw:'',       hue:'#c9403d', icon:'flame',  text:['The court','holds breath.']},
+  {id:'bolt',    name:'Ember Bolt',      cost:2, kind:'spell', target:'any',  hue:'#e8833a', icon:'bolt',   text:['Deal 3 damage','to any','target.']},
+  {id:'blessing',name:'Lantern Blessing',cost:3, kind:'spell', target:'none', hue:'#d9b45b', icon:'lantern',text:['Restore 5 life.','Draw 1 card.']},
+  {id:'starfall',name:'Starfall',        cost:4, kind:'spell', target:'none', hue:'#5b7fd9', icon:'star',   text:['Deal 2 damage','to all enemy','creatures.']},
+  {id:'wind',    name:'Second Wind',     cost:2, kind:'spell', target:'none', hue:'#3f9e8f', icon:'wave',   text:['Draw 2 cards.','Flame rises.']}
+];
+var BY_ID = {};
+POOL.forEach(function(c){ BY_ID[c.id] = c; });
+
+function buildDeck(rng){
+  var ids = ['spark','spark','moth','moth','squire','squire','fox','fox',
+    'warden','warden','witch','witch','knight','knight','serpent','dancer',
+    'golem','oracle','dragon','bolt','bolt','blessing','starfall','wind','wind'];
+  var deck = ids.map(function(id, i){
+    var base = BY_ID[id], c = {};
+    for (var k in base) c[k] = base[k];
+    c.uid = id + '-' + i; c.curHp = c.hp || 0; c.ready = false; c.justPlayed = false;
+    return c;
+  });
+  for (var i = deck.length - 1; i > 0; i--){
+    var j = Math.floor(rng() * (i + 1)), t = deck[i]; deck[i] = deck[j]; deck[j] = t;
+  }
+  return deck;
+}
+
+function mulberry(seed){
+  return function(){
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    var t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+function newSide(name, title, rng){
+  return { name:name, title:title, life:24, maxLife:24, energy:0, maxEnergy:0,
+           deck:buildDeck(rng), hand:[], board:[], fatigue:0 };
+}
+
+function newGame(seed){
+  var rng = mulberry(seed == null ? (Date.now() % 2147483647) : seed);
+  var g = {
+    screen:'title', turn:0, phase:'player', rng:rng, muted:false,
+    player:newSide('You', 'the Lantern Keeper', rng),
+    enemy:newSide('Ash Herald', 'keeper of the cold', rng),
+    selected:-1, attacker:-1, pendingSpell:-1, hover:-1,
+    log:'The court is lit. Your move, Keeper.',
+    floats:[], shake:0, winner:null, stats:{played:0, dealt:0, taken:0}
+  };
+  for (var i = 0; i < 4; i++){ drawFromDeck(g, g.player); drawFromDeck(g, g.enemy); }
+  return g;
+}
+
+function drawFromDeck(g, side){
+  if (side.deck.length === 0){
+    side.fatigue++; side.life -= side.fatigue;
+    addFloat(g, side === g.player ? 150 : 150, side === g.player ? 560 : 60,
+             '-' + side.fatigue + ' fatigue', '#e05a4e');
+    checkEnd(g); return null;
+  }
+  if (side.hand.length >= 8){ side.deck.pop(); return null; }
+  var c = side.deck.pop(); side.hand.push(c); return c;
+}
+
+function addFloat(g, x, y, text, color){
+  g.floats.push({x:x, y:y, text:text, color:color, t:0});
+}
+
+function checkEnd(g){
+  if (g.screen !== 'battle') return;
+  if (g.enemy.life <= 0){ g.screen = 'victory'; g.winner = 'player'; }
+  else if (g.player.life <= 0){ g.screen = 'defeat'; g.winner = 'enemy'; }
+}
+
+function startBattle(g){
+  g.screen = 'battle'; g.turn = 1; g.phase = 'player';
+  g.player.maxEnergy = 1; g.player.energy = 1;
+  drawFromDeck(g, g.player);
+  g.log = 'Turn 1 — play a card, then end your turn.';
+}
+
+function damageCreature(g, owner, idx, dmg){
+  var c = owner.board[idx]; if (!c) return;
+  c.curHp -= dmg;
+  if (c.curHp <= 0){
+    owner.board.splice(idx, 1);
+    g.log = c.name + ' is snuffed out.';
+  }
+}
+
+function playCard(g, side, handIdx, target){
+  var c = side.hand[handIdx]; if (!c) return false;
+  if (c.cost > side.energy) return false;
+  if (c.kind === 'creature' && side.board.length >= 5) return false;
+  side.energy -= c.cost;
+  side.hand.splice(handIdx, 1);
+  if (side === g.player) g.stats.played++;
+  if (c.kind === 'creature'){
+    c.curHp = c.hp; c.justPlayed = true;
+    c.ready = (c.kw === 'swift');
+    side.board.push(c);
+    g.log = side.name + (side === g.player ? ' summon ' : ' summons ') + c.name + '.';
+    if (c.kw === 'surge'){
+      var foe = side === g.player ? g.enemy : g.player;
+      if (foe.board.length){
+        var ti = Math.floor(g.rng() * foe.board.length);
+        g.log = c.name + ' surges into ' + foe.board[ti].name + '.';
+        damageCreature(g, foe, ti, 1);
+      } else { foe.life -= 1; g.log = c.name + ' surges at ' + foe.name + '.'; }
+    }
+  } else {
+    castSpell(g, side, c, target);
+  }
+  checkEnd(g);
+  return true;
+}
+
+function castSpell(g, side, c, target){
+  var foe = side === g.player ? g.enemy : g.player;
+  if (c.id === 'bolt'){
+    if (target && target.hero){ foe.life -= 3; g.log = 'Ember Bolt strikes ' + foe.name + ' for 3.'; }
+    else if (target && foe.board[target.idx]){
+      g.log = 'Ember Bolt hits ' + foe.board[target.idx].name + ' for 3.';
+      damageCreature(g, foe, target.idx, 3);
+    } else if (target && side.board[target.idx]){
+      g.log = 'Ember Bolt hits your ' + side.board[target.idx].name + ' for 3.';
+      damageCreature(g, side, target.idx, 3);
+    }
+  } else if (c.id === 'blessing'){
+    side.life = Math.min(side.maxLife, side.life + 5);
+    drawFromDeck(g, side);
+    g.log = 'Lantern Blessing restores ' + side.name + '.';
+  } else if (c.id === 'starfall'){
+    g.log = 'Starfall rains on the ' + (side === g.player ? 'Herald' : 'Keeper') + "'s court.";
+    for (var i = foe.board.length - 1; i >= 0; i--) damageCreature(g, foe, i, 2);
+  } else if (c.id === 'wind'){
+    drawFromDeck(g, side); drawFromDeck(g, side);
+    g.log = side.name + ' catch' + (side === g.player ? '' : 'es') + ' a second wind.';
+  }
+  checkEnd(g);
+}
+
+function attack(g, side, atkIdx, target){
+  var foe = side === g.player ? g.enemy : g.player;
+  var a = side.board[atkIdx]; if (!a || !a.ready) return false;
+  var guards = foe.board.filter(function(c){ return c.kw === 'guard'; });
+  if (guards.length && !(target && foe.board[target.idx] && foe.board[target.idx].kw === 'guard'))
+    return false;
+  a.ready = false;
+  if (target && target.hero){
+    foe.life -= a.atk;
+    if (side === g.player) g.stats.dealt += a.atk; else g.stats.taken += a.atk;
+    g.log = a.name + ' strikes ' + foe.name + ' for ' + a.atk + '.';
+    addFloat(g, 150, foe === g.player ? 560 : 60, '-' + a.atk, '#e05a4e');
+    g.shake = 6;
+    if (a.kw === 'drain') side.life = Math.min(side.maxLife, side.life + a.atk);
+  } else if (target && foe.board[target.idx]){
+    var d = foe.board[target.idx];
+    g.log = a.name + ' trades blows with ' + d.name + '.';
+    var dAtk = d.atk;
+    damageCreature(g, foe, target.idx, a.atk);
+    var ai = side.board.indexOf(a);
+    if (ai >= 0) damageCreature(g, side, ai, dAtk);
+    if (a.kw === 'drain') side.life = Math.min(side.maxLife, side.life + a.atk);
+  } else return false;
+  checkEnd(g);
+  return true;
+}
+
+function beginTurn(g, side){
+  side.maxEnergy = Math.min(10, side.maxEnergy + 1);
+  side.energy = side.maxEnergy;
+  side.board.forEach(function(c){ c.ready = true; c.justPlayed = false; });
+  drawFromDeck(g, side);
+}
+
+function aiTurn(g){
+  var ai = g.enemy, me = g.player, guard = 0;
+  /* play spells and creatures, biggest first */
+  var acted = true;
+  while (acted && guard++ < 12 && g.screen === 'battle'){
+    acted = false;
+    var best = -1, bestScore = -1;
+    for (var i = 0; i < ai.hand.length; i++){
+      var c = ai.hand[i];
+      if (c.cost > ai.energy) continue;
+      if (c.kind === 'creature' && ai.board.length >= 5) continue;
+      var score = c.cost * 2 + (c.atk || 0);
+      if (c.id === 'bolt' && me.life <= 3) score = 99;
+      if (c.id === 'starfall' && me.board.length < 2) score = -1;
+      if (c.id === 'blessing' && ai.life > 18) score = -1;
+      if (score > bestScore){ bestScore = score; best = i; }
+    }
+    if (best >= 0){
+      var card = ai.hand[best], target = null;
+      if (card.id === 'bolt'){
+        if (me.life <= 3) target = {hero:true};
+        else {
+          var ti = -1, tv = -1;
+          me.board.forEach(function(mc, mi){
+            if (mc.curHp <= 3 && mc.atk > tv){ tv = mc.atk; ti = mi; }
+          });
+          target = ti >= 0 ? {idx:ti} : {hero:true};
+        }
+      }
+      if (playCard(g, ai, best, target)) acted = true;
+    }
+  }
+  /* attack */
+  for (var b = 0; b < ai.board.length && g.screen === 'battle'; b++){
+    var a = ai.board[b];
+    if (!a.ready) continue;
+    var guardIdx = -1;
+    me.board.forEach(function(mc, mi){ if (mc.kw === 'guard' && guardIdx < 0) guardIdx = mi; });
+    if (guardIdx >= 0){ attack(g, ai, b, {idx:guardIdx}); continue; }
+    var killIdx = -1;
+    me.board.forEach(function(mc, mi){
+      if (mc.curHp <= a.atk && mc.atk >= 3 && killIdx < 0) killIdx = mi;
+    });
+    if (killIdx >= 0 && me.life > a.atk + 4) attack(g, ai, b, {idx:killIdx});
+    else attack(g, ai, b, {hero:true});
+  }
+}
+
+function endPlayerTurn(g){
+  if (g.screen !== 'battle' || g.phase !== 'player') return;
+  g.selected = -1; g.attacker = -1; g.pendingSpell = -1;
+  g.phase = 'enemy';
+  beginTurn(g, g.enemy);
+  aiTurn(g);
+  if (g.screen !== 'battle') return;
+  g.turn++;
+  g.phase = 'player';
+  beginTurn(g, g.player);
+  g.log = 'Turn ' + g.turn + ' — your move, Keeper.';
+}
+
+/* ---------- layout ---------- */
+function handRects(g){
+  var n = g.player.hand.length, cw = 122, ch = 170, gap = 10;
+  var total = n * cw + Math.max(0, n - 1) * gap;
+  var x0 = Math.max(300, (W - total) / 2 + 60), y = H - ch - 14;
+  var out = [];
+  for (var i = 0; i < n; i++) out.push({x:x0 + i * (cw + gap), y:y, w:cw, h:ch});
+  return out;
+}
+function boardRects(side, top){
+  var n = side.board.length, cw = 104, ch = 132, gap = 14;
+  var total = n * cw + Math.max(0, n - 1) * gap;
+  var x0 = (W - total) / 2;
+  var out = [];
+  for (var i = 0; i < n; i++) out.push({x:x0 + i * (cw + gap), y:top, w:cw, h:ch});
+  return out;
+}
+var END_BTN = {x:1112, y:556, w:140, h:56};
+var PLAY_BTN = {x:490, y:492, w:300, h:60};
+
+/* ---------- drawing ---------- */
+function rr(ctx, x, y, w, h, r){
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y); ctx.arcTo(x + w, y, x + w, y + r, r);
+  ctx.lineTo(x + w, y + h - r); ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+  ctx.lineTo(x + r, y + h); ctx.arcTo(x, y + h, x, y + h - r, r);
+  ctx.lineTo(x, y + r); ctx.arcTo(x, y, x + r, y, r);
+  ctx.closePath();
+}
+function text(ctx, s, x, y, size, color, align, bold, serif){
+  ctx.font = (bold ? 'bold ' : '') + size + 'px ' + (serif ? 'Georgia, serif' : 'Verdana, sans-serif');
+  ctx.fillStyle = color; ctx.textAlign = align || 'left';
+  ctx.fillText(s, x, y);
+}
+function circle(ctx, x, y, r, fill, stroke, lw){
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+  if (fill){ ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke){ ctx.strokeStyle = stroke; ctx.lineWidth = lw || 2; ctx.stroke(); }
+}
+
+function drawIcon(ctx, icon, cx, cy, s, color){
+  ctx.save();
+  ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = Math.max(2, s * 0.09);
+  if (icon === 'flame'){
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - s);
+    ctx.lineTo(cx + s * 0.62, cy + s * 0.25);
+    ctx.lineTo(cx + s * 0.34, cy + s * 0.25);
+    ctx.lineTo(cx + s * 0.5, cy + s * 0.85);
+    ctx.lineTo(cx - s * 0.5, cy + s * 0.85);
+    ctx.lineTo(cx - s * 0.34, cy + s * 0.25);
+    ctx.lineTo(cx - s * 0.62, cy + s * 0.25);
+    ctx.closePath(); ctx.fill();
+    circle(ctx, cx, cy + s * 0.45, s * 0.24, '#ffe9b0');
+  } else if (icon === 'moon'){
+    circle(ctx, cx, cy, s * 0.72, color);
+    circle(ctx, cx + s * 0.34, cy - s * 0.22, s * 0.6, 'rgba(20,16,31,0.92)');
+  } else if (icon === 'lantern'){
+    rr(ctx, cx - s * 0.5, cy - s * 0.62, s, s * 1.3, s * 0.22); ctx.stroke();
+    circle(ctx, cx, cy + s * 0.05, s * 0.3, '#ffe9b0');
+    ctx.beginPath(); ctx.moveTo(cx, cy - s * 0.62); ctx.lineTo(cx, cy - s * 0.95); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx - s * 0.5, cy + s * 0.68); ctx.lineTo(cx + s * 0.5, cy + s * 0.68); ctx.stroke();
+  } else if (icon === 'shield'){
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - s * 0.9);
+    ctx.lineTo(cx + s * 0.72, cy - s * 0.55);
+    ctx.lineTo(cx + s * 0.72, cy + s * 0.2);
+    ctx.lineTo(cx, cy + s * 0.95);
+    ctx.lineTo(cx - s * 0.72, cy + s * 0.2);
+    ctx.lineTo(cx - s * 0.72, cy - s * 0.55);
+    ctx.closePath(); ctx.fill();
+    circle(ctx, cx, cy - s * 0.05, s * 0.26, '#ffe9b0');
+  } else if (icon === 'sword'){
+    ctx.beginPath();
+    ctx.moveTo(cx + s * 0.75, cy - s * 0.9);
+    ctx.lineTo(cx - s * 0.35, cy + s * 0.45);
+    ctx.lineTo(cx - s * 0.62, cy + s * 0.18);
+    ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(cx - s * 0.15, cy + s * 0.72); ctx.lineTo(cx - s * 0.72, cy + s * 0.15); ctx.stroke();
+    circle(ctx, cx - s * 0.72, cy + s * 0.82, s * 0.16, color);
+  } else if (icon === 'wave'){
+    for (var i = -1; i <= 1; i++){
+      ctx.beginPath();
+      ctx.moveTo(cx - s * 0.85, cy + i * s * 0.42);
+      ctx.lineTo(cx - s * 0.3, cy + i * s * 0.42 - s * 0.3);
+      ctx.lineTo(cx + s * 0.25, cy + i * s * 0.42);
+      ctx.lineTo(cx + s * 0.85, cy + i * s * 0.42 - s * 0.3);
+      ctx.stroke();
+    }
+  } else if (icon === 'star'){
+    ctx.beginPath();
+    for (var k = 0; k < 10; k++){
+      var ang = -Math.PI / 2 + k * Math.PI / 5;
+      var rad = k % 2 === 0 ? s * 0.92 : s * 0.4;
+      var px = cx + Math.cos(ang) * rad, py = cy + Math.sin(ang) * rad;
+      if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath(); ctx.fill();
+  } else if (icon === 'eye'){
+    ctx.beginPath(); ctx.ellipse(cx, cy, s * 0.9, s * 0.52, 0, 0, Math.PI * 2); ctx.stroke();
+    circle(ctx, cx, cy, s * 0.3, color);
+  } else if (icon === 'bolt'){
+    ctx.beginPath();
+    ctx.moveTo(cx + s * 0.25, cy - s);
+    ctx.lineTo(cx - s * 0.55, cy + s * 0.15);
+    ctx.lineTo(cx - s * 0.02, cy + s * 0.15);
+    ctx.lineTo(cx - s * 0.3, cy + s);
+    ctx.lineTo(cx + s * 0.6, cy - s * 0.18);
+    ctx.lineTo(cx + s * 0.05, cy - s * 0.18);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawCard(ctx, c, x, y, w, h, opts){
+  opts = opts || {};
+  var playable = opts.playable, selected = opts.selected, ready = opts.ready;
+  /* shadow + body */
+  ctx.globalAlpha = 0.45; rr(ctx, x + 4, y + 6, w, h, 12);
+  ctx.fillStyle = '#000000'; ctx.fill(); ctx.globalAlpha = 1;
+  var grad = ctx.createLinearGradient(x, y, x, y + h);
+  grad.addColorStop(0, '#3a2f52'); grad.addColorStop(1, '#241c38');
+  rr(ctx, x, y, w, h, 12); ctx.fillStyle = grad; ctx.fill();
+  ctx.strokeStyle = selected ? '#ffd76a' : (playable ? '#e8b45b' : '#5a4d78');
+  ctx.lineWidth = selected ? 4 : 2.5; ctx.stroke();
+  /* art window */
+  var artH = h * 0.32;
+  var ag = ctx.createLinearGradient(x, y, x, y + artH + 14);
+  ag.addColorStop(0, c.hue); ag.addColorStop(1, '#241c38');
+  rr(ctx, x + 7, y + 7, w - 14, artH, 9); ctx.fillStyle = ag; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,233,176,0.55)'; ctx.lineWidth = 1.5; ctx.stroke();
+  drawIcon(ctx, c.icon, x + w / 2, y + 7 + artH / 2, Math.min(w, h) * 0.2, '#ffe9b0');
+  /* name */
+  var nameSize = c.name.length > 14 ? 11 : (w > 110 ? 13.5 : 11.5);
+  text(ctx, c.name, x + w / 2, y + artH + 24, nameSize, '#f3e9d2', 'center', true, true);
+  var typeLine = c.kind === 'spell' ? 'Lantern Spell' :
+    (c.kw ? c.kw.charAt(0).toUpperCase() + c.kw.slice(1) + ' Creature' : 'Court Creature');
+  text(ctx, typeLine, x + w / 2, y + artH + 40, 10.5, '#b9a8d9', 'center', false);
+  /* rules text */
+  var lines = c.text || [];
+  for (var i = 0; i < lines.length; i++)
+    text(ctx, lines[i], x + w / 2, y + artH + 54 + i * 12.5, w > 110 ? 10.5 : 9.5, '#d8cdea', 'center', false);
+  /* cost gem */
+  circle(ctx, x + 15, y + 15, 14, '#2e6fd8', '#bcd6ff', 2);
+  text(ctx, String(c.cost), x + 15, y + 21, 16, '#ffffff', 'center', true);
+  /* atk / hp */
+  if (c.kind === 'creature'){
+    circle(ctx, x + 16, y + h - 16, 15, '#c9403d', '#ffc4b8', 2);
+    text(ctx, String(c.atk), x + 16, y + h - 10, 16, '#ffffff', 'center', true);
+    var hurt = c.curHp < c.hp;
+    circle(ctx, x + w - 16, y + h - 16, 15, hurt ? '#8c2f2c' : '#3f9e5f', '#c8f2d4', 2);
+    text(ctx, String(c.curHp), x + w - 16, y + h - 10, 16, hurt ? '#ffd0c8' : '#ffffff', 'center', true);
+  }
+  if (ready){
+    ctx.strokeStyle = '#8be28b'; ctx.lineWidth = 3;
+    rr(ctx, x - 3, y - 3, w + 6, h + 6, 14); ctx.stroke();
+    rr(ctx, x + w - 52, y + 6, 46, 17, 8); ctx.fillStyle = '#2e7d4f'; ctx.fill();
+    text(ctx, 'READY', x + w - 29, y + 19, 10, '#ffffff', 'center', true);
+  }
+  if (opts.dim){
+    ctx.globalAlpha = 0.45; rr(ctx, x, y, w, h, 12);
+    ctx.fillStyle = '#14101f'; ctx.fill(); ctx.globalAlpha = 1;
+  }
+}
+
+function drawCardBack(ctx, x, y, w, h){
+  rr(ctx, x, y, w, h, 9); ctx.fillStyle = '#4a2f3a'; ctx.fill();
+  ctx.strokeStyle = '#a86a7d'; ctx.lineWidth = 2; ctx.stroke();
+  rr(ctx, x + 6, y + 6, w - 12, h - 12, 7);
+  ctx.strokeStyle = 'rgba(255,210,200,0.5)'; ctx.lineWidth = 1.5; ctx.stroke();
+  drawIcon(ctx, 'moon', x + w / 2, y + h / 2, w * 0.24, '#e8b8c4');
+}
+
+function drawHero(ctx, side, x, y, isPlayer, g){
+  var grad = ctx.createLinearGradient(x, y, x, y + 116);
+  grad.addColorStop(0, isPlayer ? '#4a3a68' : '#5a3040');
+  grad.addColorStop(1, '#241c38');
+  rr(ctx, x, y, 236, 116, 14); ctx.fillStyle = grad; ctx.fill();
+  ctx.strokeStyle = isPlayer ? '#e8b45b' : '#c46a7d'; ctx.lineWidth = 2.5; ctx.stroke();
+  drawIcon(ctx, isPlayer ? 'lantern' : 'moon', x + 42, y + 46, 26, '#ffe9b0');
+  text(ctx, side.name, x + 80, y + 34, 19, '#f3e9d2', 'left', true, true);
+  text(ctx, side.title, x + 80, y + 54, 12, '#b9a8d9', 'left', false);
+  /* life */
+  circle(ctx, x + 94, y + 86, 15, '#c9403d', '#ffc4b8', 2);
+  text(ctx, String(Math.max(0, side.life)), x + 94, y + 92, 16, '#ffffff', 'center', true);
+  text(ctx, 'life', x + 114, y + 92, 12, '#d8cdea', 'left', false);
+  /* energy orbs */
+  for (var i = 0; i < side.maxEnergy; i++){
+    var ox = x + 164 + (i % 5) * 14, oy = y + 84 + Math.floor(i / 5) * 15;
+    circle(ctx, ox, oy, 6, i < side.energy ? '#57a8ff' : '#3a3350', '#bcd6ff', 1);
+  }
+  if (side.maxEnergy > 0)
+    text(ctx, 'ember ' + side.energy + '/' + side.maxEnergy, x + 224, y + 72, 11, '#9fc6ff', 'right', true);
+  text(ctx, 'deck ' + side.deck.length + ' · hand ' + side.hand.length,
+       x + 14, y + 112, 11, '#8f80b3', 'left', false);
+}
+
+function drawBackground(ctx, g, withTable){
+  var grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#1d1730'); grad.addColorStop(0.5, '#2a2144'); grad.addColorStop(1, '#171126');
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+  /* court arches */
+  ctx.globalAlpha = 0.16;
+  for (var i = 0; i < 7; i++){
+    var x = 70 + i * 180;
+    rr(ctx, x, 40, 110, 640, 55); ctx.fillStyle = '#0f0b1c'; ctx.fill();
+    ctx.strokeStyle = '#e8b45b'; ctx.lineWidth = 2; ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  /* hanging lanterns */
+  var spots = [[120, 70], [330, 46], [640, 60], [950, 46], [1160, 70]];
+  spots.forEach(function(p){
+    ctx.strokeStyle = 'rgba(232,180,91,0.6)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(p[0], 0); ctx.lineTo(p[0], p[1] - 22); ctx.stroke();
+    circle(ctx, p[0], p[1], 26, 'rgba(255,190,90,0.18)');
+    drawIcon(ctx, 'lantern', p[0], p[1], 17, '#ffd76a');
+  });
+  if (!withTable) return;
+  /* table felt */
+  var tg = ctx.createLinearGradient(0, 250, 0, 470);
+  tg.addColorStop(0, '#33455e'); tg.addColorStop(1, '#26354a');
+  rr(ctx, 270, 250, 740, 220, 26); ctx.fillStyle = tg; ctx.fill();
+  ctx.strokeStyle = 'rgba(232,180,91,0.45)'; ctx.lineWidth = 2; ctx.stroke();
+}
+
+function drawTitle(ctx, g){
+  drawBackground(ctx, g);
+  text(ctx, 'EMBER COURT', W / 2, 150, 76, '#f3e9d2', 'center', true, true);
+  text(ctx, '—  L A N T E R N   D U E L  —', W / 2, 196, 24, '#e8b45b', 'center', true);
+  text(ctx, 'A turn-based card duel for the last light in the court.',
+       W / 2, 234, 17, '#d8cdea', 'center', false);
+  /* fanned showcase cards */
+  var show = ['fox', 'warden', 'dragon', 'witch', 'serpent'];
+  show.forEach(function(id, i){
+    var c = {}; var base = BY_ID[id];
+    for (var k in base) c[k] = base[k];
+    c.curHp = c.hp;
+    drawCard(ctx, c, 356 + i * 118, 256 + Math.abs(i - 2) * 12, 108, 150, {playable:i === 2});
+  });
+  /* how to play */
+  text(ctx, 'Spend ember energy to summon creatures and cast spells. Guard creatures',
+       W / 2, 446, 15, '#b9a8d9', 'center', false);
+  text(ctx, 'must be attacked first. Bring the Ash Herald from 24 life to zero.',
+       W / 2, 468, 15, '#b9a8d9', 'center', false);
+  var b = PLAY_BTN;
+  rr(ctx, b.x, b.y, b.w, b.h, 16); ctx.fillStyle = '#c96a2e'; ctx.fill();
+  ctx.strokeStyle = '#ffd76a'; ctx.lineWidth = 3; ctx.stroke();
+  text(ctx, 'LIGHT THE LANTERN', W / 2, b.y + 39, 22, '#ffffff', 'center', true);
+  text(ctx, 'Mouse or keys 1-7 · Space ends turn · M mutes',
+       W / 2, 586, 14, '#8f80b3', 'center', false);
+}
+
+function drawBattle(ctx, g){
+  drawBackground(ctx, g, true);
+  var sx = g.shake ? (Math.random() - 0.5) * g.shake : 0;
+  ctx.save(); ctx.translate(sx, 0);
+  /* enemy hero + hand backs */
+  drawHero(ctx, g.enemy, 26, 22, false, g);
+  var n = g.enemy.hand.length, bw = 52, bh = 74;
+  var x0 = (W - n * (bw + 8)) / 2 + 120;
+  for (var i = 0; i < n; i++) drawCardBack(ctx, x0 + i * (bw + 8), 26, bw, bh);
+  text(ctx, 'Ash Herald hand', x0 + n * (bw + 8) / 2 - 4, 118, 12, '#8f80b3', 'center', false);
+  /* boards */
+  var er = boardRects(g.enemy, 128);
+  g.enemy.board.forEach(function(c, i){
+    drawCard(ctx, c, er[i].x, er[i].y, er[i].w, er[i].h,
+             {selected: g.pendingSpell >= 0 || g.attacker >= 0});
+  });
+  if (!g.enemy.board.length)
+    text(ctx, '— the Herald\'s court is empty —', W / 2, 200, 15, '#7d739e', 'center', false);
+  var pr = boardRects(g.player, 300);
+  g.player.board.forEach(function(c, i){
+    drawCard(ctx, c, pr[i].x, pr[i].y, pr[i].w, pr[i].h,
+             {ready: c.ready && g.phase === 'player', selected: g.attacker === i});
+  });
+  if (!g.player.board.length)
+    text(ctx, '— summon a creature from your hand —', W / 2, 372, 15, '#7d739e', 'center', false);
+  /* log strip */
+  rr(ctx, 340, 266, 600, 28, 14); ctx.fillStyle = 'rgba(15,11,28,0.82)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(232,180,91,0.5)'; ctx.lineWidth = 1.5; ctx.stroke();
+  text(ctx, g.log, W / 2, 285, 14.5, '#f3e9d2', 'center', false);
+  text(ctx, 'Turn ' + g.turn, 300, 285, 14, '#e8b45b', 'center', true);
+  /* player hero + hand */
+  drawHero(ctx, g.player, 26, 544, true, g);
+  var hr = handRects(g);
+  g.player.hand.forEach(function(c, i){
+    var lift = (g.selected === i || g.pendingSpell === i) ? 18 : 0;
+    drawCard(ctx, c, hr[i].x, hr[i].y - lift, hr[i].w, hr[i].h, {
+      playable: c.cost <= g.player.energy && g.phase === 'player',
+      selected: g.selected === i || g.pendingSpell === i,
+      dim: c.cost > g.player.energy
+    });
+    text(ctx, String(i + 1), hr[i].x + hr[i].w / 2, hr[i].y + hr[i].h + 2, 11, '#8f80b3', 'center', true);
+  });
+  /* hint */
+  var hint = g.pendingSpell >= 0 ? 'Choose a target for ' + g.player.hand[g.pendingSpell].name + ' (Esc cancels)' :
+             g.attacker >= 0 ? 'Choose who ' + g.player.board[g.attacker].name + ' attacks (Esc cancels)' :
+             'Click a glowing card to play it · click a READY creature to attack';
+  text(ctx, hint, 640, 510, 14, '#b9a8d9', 'center', false);
+  /* end turn */
+  var b = END_BTN;
+  rr(ctx, b.x, b.y, b.w, b.h, 14);
+  ctx.fillStyle = g.phase === 'player' ? '#2e7d4f' : '#3a3350'; ctx.fill();
+  ctx.strokeStyle = '#8be28b'; ctx.lineWidth = 2.5; ctx.stroke();
+  text(ctx, 'END TURN', b.x + b.w / 2, b.y + 36, 19, '#ffffff', 'center', true);
+  text(ctx, 'Space', b.x + b.w / 2, b.y + 76, 12, '#8f80b3', 'center', false);
+  /* floats */
+  g.floats.forEach(function(f){
+    ctx.globalAlpha = Math.max(0, 1 - f.t / 60);
+    text(ctx, f.text, f.x, f.y - f.t * 0.7, 22, f.color, 'center', true);
+    ctx.globalAlpha = 1;
+  });
+  ctx.restore();
+}
+
+function drawEnd(ctx, g, won){
+  drawBattle(ctx, g);
+  ctx.globalAlpha = 0.72; ctx.fillStyle = '#0f0b1c'; ctx.fillRect(0, 0, W, H);
+  ctx.globalAlpha = 1;
+  rr(ctx, 340, 170, 600, 360, 24);
+  var grad = ctx.createLinearGradient(0, 170, 0, 530);
+  grad.addColorStop(0, won ? '#4a3a68' : '#4a2f3a'); grad.addColorStop(1, '#241c38');
+  ctx.fillStyle = grad; ctx.fill();
+  ctx.strokeStyle = won ? '#ffd76a' : '#c46a7d'; ctx.lineWidth = 3; ctx.stroke();
+  drawIcon(ctx, won ? 'lantern' : 'moon', W / 2, 248, 40, won ? '#ffd76a' : '#e8b8c4');
+  text(ctx, won ? 'VICTORY' : 'THE LIGHT GOES OUT', W / 2, 340, won ? 52 : 40, '#f3e9d2', 'center', true, true);
+  text(ctx, won ? 'The Ash Herald bows. The court stays lit another night.'
+                : 'The Herald takes the court. Relight, and duel again.',
+       W / 2, 380, 16, '#d8cdea', 'center', false);
+  text(ctx, 'Turns: ' + g.turn + '    Cards played: ' + g.stats.played +
+            '    Damage dealt: ' + g.stats.dealt + '    Damage taken: ' + g.stats.taken,
+       W / 2, 424, 15, '#b9a8d9', 'center', false);
+  text(ctx, 'Your life: ' + Math.max(0, g.player.life) + '    Herald life: ' + Math.max(0, g.enemy.life),
+       W / 2, 452, 15, '#b9a8d9', 'center', false);
+  var b = {x:490, y:472, w:300, h:0};
+  rr(ctx, b.x, 468, b.w, 46, 14); ctx.fillStyle = '#c96a2e'; ctx.fill();
+  ctx.strokeStyle = '#ffd76a'; ctx.lineWidth = 2.5; ctx.stroke();
+  text(ctx, 'DUEL AGAIN  (Enter)', W / 2, 498, 19, '#ffffff', 'center', true);
+}
+
+function draw(g, ctx){
+  if (g.screen === 'title') drawTitle(ctx, g);
+  else if (g.screen === 'victory') drawEnd(ctx, g, true);
+  else if (g.screen === 'defeat') drawEnd(ctx, g, false);
+  else drawBattle(ctx, g);
+}
+
+/* deterministic scenes for screenshots */
+function mkCard(id, curHp){
+  var base = BY_ID[id], c = {};
+  for (var k in base) c[k] = base[k];
+  c.curHp = curHp == null ? c.hp : curHp; c.ready = false; c.justPlayed = false;
+  return c;
+}
+function applyScene(g, scene){
+  if (scene === 'title'){ g.screen = 'title'; return g; }
+  g.screen = 'battle'; g.turn = 6; g.phase = 'player';
+  g.enemy.life = 15; g.enemy.maxEnergy = 6; g.enemy.energy = 1;
+  g.enemy.hand = [mkCard('knight'), mkCard('bolt'), mkCard('golem'), mkCard('moth')];
+  g.enemy.board = [mkCard('warden', 3), mkCard('witch', 3), mkCard('knight', 4)];
+  g.player.life = 18; g.player.maxEnergy = 6; g.player.energy = 4;
+  var fox = mkCard('fox', 2); fox.ready = true;
+  var serp = mkCard('serpent', 5); serp.ready = true;
+  g.player.board = [fox, mkCard('squire', 3), serp];
+  g.player.hand = [mkCard('bolt'), mkCard('dancer'), mkCard('blessing'), mkCard('spark'), mkCard('oracle')];
+  g.selected = 0;
+  g.log = 'Flame Dancer waits in hand — 4 ember left this turn.';
+  g.stats = {played:9, dealt:9, taken:6};
+  if (scene === 'victory'){
+    g.enemy.life = 0; g.enemy.board = [mkCard('warden', 2)];
+    g.screen = 'victory'; g.winner = 'player'; g.turn = 9;
+    g.stats = {played:14, dealt:24, taken:11}; g.player.life = 9;
+    g.log = 'Cinder Dragon strikes Ash Herald for 9.';
+  }
+  if (scene === 'defeat'){
+    g.player.life = 0; g.player.board = [mkCard('squire', 1)];
+    g.screen = 'defeat'; g.winner = 'enemy'; g.turn = 8;
+    g.stats = {played:11, dealt:13, taken:24}; g.enemy.life = 11;
+    g.log = 'Ash Knight strikes You for 4.';
+  }
+  return g;
+}
+
+/* ---------- browser bootstrap ---------- */
+if (typeof document !== 'undefined'){
+  var cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+  var game = newGame();
+  var params = new URLSearchParams(location.search);
+  if (params.get('scene')) applyScene(game, params.get('scene'));
+  var audio = null;
+  function beep(freq, dur){
+    if (game.muted) return;
+    try {
+      audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+      var o = audio.createOscillator(), gn = audio.createGain();
+      o.frequency.value = freq; o.type = 'sine';
+      gn.gain.setValueAtTime(0.12, audio.currentTime);
+      gn.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + dur);
+      o.connect(gn); gn.connect(audio.destination);
+      o.start(); o.stop(audio.currentTime + dur);
+    } catch (e) {}
+  }
+  function inRect(x, y, r){ return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
+  function restart(){ var m = game.muted; game = newGame(); game.muted = m; startBattle(game); }
+  function tryPlayHand(i){
+    var c = game.player.hand[i]; if (!c) return;
+    if (c.cost > game.player.energy){ game.log = 'Not enough ember for ' + c.name + '.'; beep(160, 0.15); return; }
+    if (c.kind === 'spell' && c.target === 'any'){ game.pendingSpell = i; game.attacker = -1; beep(660, 0.08); return; }
+    if (playCard(game, game.player, i, null)) beep(c.kind === 'spell' ? 880 : 520, 0.12);
+    else { game.log = 'Your court is full (5 creatures).'; beep(160, 0.15); }
+  }
+  cv.addEventListener('click', function(ev){
+    var rect = cv.getBoundingClientRect();
+    var x = (ev.clientX - rect.left) * W / rect.width;
+    var y = (ev.clientY - rect.top) * H / rect.height;
+    if (game.screen === 'title'){
+      if (inRect(x, y, PLAY_BTN)){ startBattle(game); beep(740, 0.15); }
+      return;
+    }
+    if (game.screen === 'victory' || game.screen === 'defeat'){
+      if (x >= 490 && x <= 790 && y >= 468 && y <= 514) restart();
+      return;
+    }
+    if (game.phase !== 'player') return;
+    if (inRect(x, y, END_BTN)){ endPlayerTurn(game); beep(440, 0.12); return; }
+    var er = boardRects(game.enemy, 128), pr = boardRects(game.player, 300), hr = handRects(game);
+    var i;
+    if (game.pendingSpell >= 0){
+      for (i = 0; i < er.length; i++)
+        if (inRect(x, y, er[i])){ var s = game.pendingSpell; game.pendingSpell = -1;
+          playCard(game, game.player, s, {idx:i}); beep(880, 0.12); return; }
+      for (i = 0; i < pr.length; i++)
+        if (inRect(x, y, pr[i])){ var s2 = game.pendingSpell; game.pendingSpell = -1;
+          /* own-board target uses foe-relative index trick: emulate via direct damage */
+          var card = game.player.hand[s2];
+          game.player.energy -= card.cost; game.player.hand.splice(s2, 1);
+          game.log = 'Ember Bolt hits your ' + game.player.board[i].name + ' for 3.';
+          damageCreature(game, game.player, i, 3); checkEnd(game); beep(880, 0.12); return; }
+      if (x >= 26 && x <= 262 && y >= 22 && y <= 138){
+        var s3 = game.pendingSpell; game.pendingSpell = -1;
+        playCard(game, game.player, s3, {hero:true}); beep(880, 0.12); return;
+      }
+      game.pendingSpell = -1; return;
+    }
+    if (game.attacker >= 0){
+      for (i = 0; i < er.length; i++)
+        if (inRect(x, y, er[i])){
+          if (attack(game, game.player, game.attacker, {idx:i})){ game.attacker = -1; beep(300, 0.12); }
+          else { game.log = 'A Guard creature must be attacked first.'; beep(160, 0.15); }
+          return;
+        }
+      if (x >= 26 && x <= 262 && y >= 22 && y <= 138){
+        if (attack(game, game.player, game.attacker, {hero:true})){ game.attacker = -1; beep(300, 0.12); }
+        else { game.log = 'A Guard creature must be attacked first.'; beep(160, 0.15); }
+        return;
+      }
+      game.attacker = -1; return;
+    }
+    for (i = 0; i < hr.length; i++)
+      if (inRect(x, y, hr[i])){ tryPlayHand(i); return; }
+    for (i = 0; i < pr.length; i++)
+      if (inRect(x, y, pr[i])){
+        if (game.player.board[i].ready){ game.attacker = i; beep(660, 0.08); }
+        else game.log = game.player.board[i].name + ' cannot attack yet.';
+        return;
+      }
+  });
+  document.addEventListener('keydown', function(ev){
+    if (ev.key === 'm' || ev.key === 'M'){ game.muted = !game.muted; return; }
+    if (game.screen === 'title' && ev.key === 'Enter'){ startBattle(game); return; }
+    if ((game.screen === 'victory' || game.screen === 'defeat') && ev.key === 'Enter'){ restart(); return; }
+    if (game.screen !== 'battle') return;
+    if (ev.key === ' '){ ev.preventDefault(); endPlayerTurn(game); }
+    else if (ev.key === 'Escape'){ game.attacker = -1; game.pendingSpell = -1; game.selected = -1; }
+    else if (/^[1-8]$/.test(ev.key)) tryPlayHand(parseInt(ev.key, 10) - 1);
+  });
+  (function loop(){
+    game.floats = game.floats.filter(function(f){ f.t++; return f.t < 60; });
+    if (game.shake > 0) game.shake *= 0.85;
+    draw(game, ctx);
+    requestAnimationFrame(loop);
+  })();
+}
+</script>
+</body>
+</html>
