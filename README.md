@@ -4,8 +4,8 @@
 [![rank](https://make.fun/badge/best-card-game-20261218-0000/SANDWICH1997/lantern-duel-ember-court/rank.svg)](https://make.fun/bounty/best-card-game-20261218-0000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-card-game-20261218-0000)
 [![reward](https://make.fun/badge/best-card-game-20261218-0000/SANDWICH1997/lantern-duel-ember-court/reward.svg)](https://make.fun/bounty/best-card-game-20261218-0000?utm_source=github&utm_medium=readme&utm_campaign=best-card-game-20261218-0000)
 
-**Ember Court — Lantern Duel** — a complete turn-based card battler in one
-offline HTML file. You are the Lantern Keeper; across the table sits the
+**Ember Court — Lantern Duel** — a complete turn-based card battler in
+plain offline files (no build step, no network). You are the Lantern Keeper; across the table sits the
 Ash Herald, and only one of you keeps the court's last light.
 
 - **A real duel**: 24 life each, ember energy that grows every turn, a
@@ -19,11 +19,21 @@ Ash Herald, and only one of you keeps the court's last light.
   the turn it lands, Drain heals you for the damage dealt, Surge pings
   a random enemy on arrival.
 - **Readable table**: both heroes' life and energy, the Herald's hand,
-  ready-creature highlights, a running battle log, and win/loss screens
-  with your duel stats.
+  ready-creature highlights, a running battle log, a keyword legend,
+  and a Herald Threat panel that shows next turn's incoming damage so
+  every turn is a readable decision — race, trade, or hide behind Guard.
+- **Cards that read at a glance**: rarity frames (bronze to gold),
+  colour-and-shape keyword badges, and big cost/attack/health gems.
+- **Feel**: cards slide and flip in, creatures lunge, hits burst into
+  sparks, and victory lands with rays, confetti and a trophy.
 - **Mouse and keyboard**: click cards and targets, or press 1–8 to play
   from hand, Space to end the turn, Esc to cancel, M to mute the
   WebAudio chimes.
+
+Source is split by job under `game/js/`: `cards.js` (pool, badges,
+rarity), `engine.js` (rules), `ai.js` (opponent + threat report),
+`render.js` (drawing + animation), `scenes.js`, `audio.js`, `main.js`
+(input + loop).
 
 Demo scenes for screenshots: `game/index.html?scene=title|battle|victory|defeat`.
 
